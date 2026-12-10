@@ -29,7 +29,7 @@
     <div class="topbar-right">
       <button class="version-badge" :class="{ 'has-update': updateInfo.hasUpdate }" @click="openUpdateDialog" title="点击检查更新">
         <span v-if="updateInfo.hasUpdate">● 有新版本 {{ updateInfo.latest }}</span>
-        <span v-else>v2.5</span>
+        <span v-else>v2.6</span>
       </button>
       <span class="status-dot" :class="busy ? 'working' : 'ready'"></span>
       <span class="status-text">{{ statusText }}</span>
@@ -167,14 +167,20 @@
             <span class="action-icon blue"><svg viewBox="0 0 24 24"><path d="M2 12h4l3-8 6 16 3-8h4"/></svg></span>
             <span class="action-label"><b>测试连通</b><small>按登录模式连接 + 读取基础信息</small></span>
           </button>
-          <button class="action-btn" @click="exportConfig" :disabled="busy || !checkedCount">
-            <span class="action-icon teal"><svg viewBox="0 0 24 24"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg></span>
-            <span class="action-label"><b>导出配置</b><small>备份设备当前配置</small></span>
-          </button>
-          <button class="action-btn" @click="exportProductDocs" :disabled="busy || !devices.length">
-            <span class="action-icon teal"><svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5v-13z"/><path d="M8 7h8M8 11h8M8 15h5"/></svg></span>
-            <span class="action-label"><b>产品文档&amp;维护手册</b><small>按型号去重查询，汇总导出 txt</small></span>
-          </button>
+          <div class="action-with-preview">
+            <button class="action-btn" @click="exportConfig" :disabled="busy || !checkedCount">
+              <span class="action-icon teal"><svg viewBox="0 0 24 24"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg></span>
+              <span class="action-label"><b>导出配置</b><small>备份设备当前配置</small></span>
+            </button>
+            <button class="preview-chip" @click="preview('config')" title="预览最近一次导出的配置">预览</button>
+          </div>
+          <div class="action-with-preview">
+            <button class="action-btn" @click="exportProductDocs" :disabled="busy || !devices.length">
+              <span class="action-icon teal"><svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5v-13z"/><path d="M8 7h8M8 11h8M8 15h5"/></svg></span>
+              <span class="action-label"><b>产品文档&amp;维护手册</b><small>按型号去重查询，汇总导出 txt</small></span>
+            </button>
+            <button class="preview-chip" @click="preview('product_docs')" title="预览最近一次查询的产品文档">预览</button>
+          </div>
           <button class="action-btn primary" @click="openWarrantyDialog" :disabled="busy">
             <span class="action-icon purple"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></span>
             <span class="action-label"><b>采集维保</b><small>自动采集ESN+查询 / 手工导入</small></span>
@@ -183,10 +189,13 @@
             <span class="action-icon orange"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 17v3h16v-3"/></svg></span>
             <span class="action-label"><b>读取维保表</b><small>自动读取最新 ivyborg.xls</small></span>
           </button>
-          <button class="action-btn" @click="saveExcel" :disabled="busy || !recordCount">
-            <span class="action-icon green"><svg viewBox="0 0 24 24"><path d="M4 4h13l3 3v13H4zM8 4v6h8V4M8 20v-6h8v6"/></svg></span>
-            <span class="action-label"><b>导出 Excel</b><small>保存采集信息形成设备档案文件 <em v-if="recordCount">({{ recordCount }})</em></small></span>
-          </button>
+          <div class="action-with-preview">
+            <button class="action-btn" @click="saveExcel" :disabled="busy || !canExport">
+              <span class="action-icon green"><svg viewBox="0 0 24 24"><path d="M4 4h13l3 3v13H4zM8 4v6h8V4M8 20v-6h8v6"/></svg></span>
+              <span class="action-label"><b>导出 Excel</b><small>保存采集信息形成设备档案文件 <em v-if="canExport">(设备 {{ exportStatus.devices }} / 维保 {{ exportStatus.warranty }})</em></small></span>
+            </button>
+            <button class="preview-chip" @click="preview('excel')" title="预览即将导出的设备档案">预览</button>
+          </div>
         </div>
         <button class="stop-btn" @click="callApi('stop')" :disabled="!busy">
           <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>
@@ -399,6 +408,24 @@
           {{ updateDialog.updating ? '正在更新 ...' : '立即更新' }}
         </button>
         <button v-else class="btn btn-ghost" @click="checkUpdate(false)" :disabled="updateDialog.checking">重新检查</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 内容预览弹窗（导出 Excel / 配置 / 产品文档共用） -->
+  <div class="modal-mask" v-if="previewDialog.show" @click.self="previewDialog.show=false">
+    <div class="modal modal-preview">
+      <div class="modal-head">
+        <h3>{{ previewDialog.title }}</h3>
+        <button class="modal-close" @click="previewDialog.show=false">×</button>
+      </div>
+      <div class="modal-body preview-body">
+        <div v-if="previewDialog.loading" class="preview-placeholder">正在生成预览 ...</div>
+        <p v-else-if="previewDialog.error" class="preview-placeholder">{{ previewDialog.error }}</p>
+        <pre v-else class="preview-text">{{ previewDialog.text }}</pre>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" @click="previewDialog.show=false">关闭</button>
       </div>
     </div>
   </div>
