@@ -36,7 +36,7 @@ BATCH_TEMPLATE_FILE = os.path.join(RESOURCE_DIR, "assets", "批量设备IP登录
 CACHE_FILE = os.path.join(APP_DIR, "device_list_cache.json")
 
 # ---- 自动更新（GitHub Releases）----
-CURRENT_VERSION = "2.5.0"
+CURRENT_VERSION = "2.6.0"
 DEFAULT_UPDATE_REPO = "THK-J/zhuanwei-material-assistant"
 UPDATE_CONFIG_FILE = os.path.join(APP_DIR, "update_config.json")
 UPDATE_DIR = os.path.join(APP_DIR, "updates")
@@ -52,12 +52,15 @@ class Api:
         self._seq = 0
         self._stop_flag = False
         self._busy = False
-        self._batch_records = []
+        self._batch_records = []          # 内存临时区：设备信息（导出 Excel 时落盘并清空）
         self._last_result_path = None
-        self._warranty_cache = []
+        self._warranty_cache = []          # 内存临时区：维保信息（导出 Excel 时落盘并清空）
         self._warranty_loaded_sig = None   # 已加载维保文件签名，避免重复导入
         self._last_project_name = ""
+        # 预览缓存：产品文档 / 配置在各自任务完成后留存内容，供「预览」按钮查看
+        self._preview_store = {"product_docs": [], "config": []}
         self._task_lock = threading.Lock()
+        self._buffer_lock = threading.RLock()   # 保护内存临时区的并发读写
         # 并发采集相关锁：JS 推送 / 缓存落盘 / 设备列表修改
         self._js_lock = threading.Lock()
         self._cache_lock = threading.Lock()
@@ -72,7 +75,7 @@ class Api:
         self._browser = self._load_browser_setting()
         self._browser_background = self._load_background_setting()
 
-        # 自动更新：Gitee 仓库地址（持久化），默认空表示未配置
+        # 自动更新：GitHub 仓库地址（持久化），默认空表示未配置
         self._update_repo = self._load_update_repo()
 
     # ============ 窗口/事件 ============
@@ -135,6 +138,7 @@ class Api:
             "parallel": self._parallel,
             "app_dir": APP_DIR,
             "update": self.get_update_setting(),
+            "export_status": self.get_export_status(),
         }
 
     @staticmethod
@@ -358,6 +362,70 @@ class Api:
         except Exception:
             pass
 
+    # ============ 内存临时档案（导出 Excel 时才落盘、才清空）============
+    @staticmethod
+    def _device_record_key(rec):
+        """设备记录的去重指纹：优先整机条码 ESN，其次「网元名+IP」，最后整行。"""
+        esn = str(rec.get("esn") or "").strip()
+        if esn:
+            return ("esn", esn.upper())
+        ne = str(rec.get("ne_name") or "").strip()
+        host = str(rec.get("_host") or rec.get("ip") or "").strip()
+        if ne or host:
+            return ("host", ne.upper(), host.lower())
+        return ("row", tuple(str(rec.get(k, "")) for k in
+                             ("device_model", "host_ver", "patch_ver", "province", "city", "address")))
+
+    def _merge_device_records(self, records):
+        """把设备记录合并进内存临时区（去重、不覆盖），返回新增条数。"""
+        added = 0
+        with self._buffer_lock:
+            seen = {self._device_record_key(r) for r in self._batch_records}
+            for rec in records:
+                key = self._device_record_key(rec)
+                if key in seen:
+                    continue
+                seen.add(key)
+                self._batch_records.append(rec)
+                added += 1
+        return added
+
+    def _merge_warranty_rows(self, rows):
+        """把维保行合并进内存临时区（内容级去重、不覆盖），返回新增条数。"""
+        added = 0
+        with self._buffer_lock:
+            seen = {excel_utils._warranty_row_key(r) for r in self._warranty_cache}
+            for row in rows:
+                key = excel_utils._warranty_row_key(row)
+                if key in seen:
+                    continue
+                seen.add(key)
+                self._warranty_cache.append(row)
+                added += 1
+        return added
+
+    def get_export_status(self):
+        """前端据此决定是否允许导出 Excel，以及按钮上的计数提示。"""
+        with self._buffer_lock:
+            dev = len(self._batch_records)
+            war = len(self._warranty_cache)
+        return {"ok": True, "devices": dev, "warranty": war, "can_export": bool(dev or war)}
+
+    def push_export_status(self):
+        """把临时区计数推送到前端，实时更新导出按钮可用状态。"""
+        s = self.get_export_status()
+        self._js(f"window.App.setExportStatus({json.dumps(s, ensure_ascii=False)})")
+
+    def clear_temp_buffer(self):
+        """清空内存临时档案（导出 Excel 成功后调用）。"""
+        with self._buffer_lock:
+            d = len(self._batch_records)
+            w = len(self._warranty_cache)
+            self._batch_records = []
+            self._warranty_cache = []
+        self.push_export_status()
+        return d, w
+
     # ============ 文件对话框（tkinter 原生，稳定可靠）============
     # 说明：pywebview 的对话框 API 在不同版本间差异较大（open_file_dialog /
     # create_file_dialog / save_file_dialog 等），且必须在窗口就绪后调用。
@@ -506,30 +574,18 @@ class Api:
         if not rows:
             return {"ok": False, "error": "未找到有效数据行"}
 
-        if self._last_result_path and os.path.isfile(self._last_result_path):
-            written, skipped = excel_utils.append_warranty_to_excel(
-                self._last_result_path, rows)
-            if skipped:
-                self.push_log(f"  ℹ️ 跳过 {skipped} 行重复维保数据（档案中已存在）", "info")
-            self.push_log(f"  ✅ 已写入 {written} 行维保数据到当前档案", "ok")
-        else:
-            # 暂存也按内容去重：多次查询可能有重叠行，避免缓存里累积重复
-            seen = {excel_utils._warranty_row_key(r) for r in self._warranty_cache}
-            fresh = []
-            for r in rows:
-                k = excel_utils._warranty_row_key(r)
-                if k in seen:
-                    continue
-                seen.add(k)
-                fresh.append(r)
-            dup = len(rows) - len(fresh)
-            if dup:
-                self.push_log(f"  ℹ️ 暂存时跳过 {dup} 行重复维保数据", "info")
-            self._warranty_cache.extend(fresh)
-            self.push_log(f"  ⚠️ 暂未导出档案，维保数据已暂存（{len(fresh)} 行），导出 Excel 时一并写入", "info")
+        # 统一合并进内存临时区：按内容去重、不覆盖，导出 Excel 时一并落盘
+        fresh = self._merge_warranty_rows(rows)
+        dup = len(rows) - fresh
+        if dup:
+            self.push_log(f"  ℹ️ 跳过 {dup} 行重复维保数据（临时档案中已存在）", "info")
+        with self._buffer_lock:
+            total_war = len(self._warranty_cache)
+        self.push_log(f"  ✅ 维保数据已合并到临时档案（新增 {fresh} 行，累计 {total_war} 行），导出 Excel 时写入", "ok")
+        self.push_export_status()
         if sig:
             self._warranty_loaded_sig = sig
-        return {"ok": True, "rows": len(rows)}
+        return {"ok": True, "rows": len(rows), "added": fresh}
 
     def import_warranty_from_path(self, path):
         """手动指定路径读取维保表（保留原有的手动导入入口）。"""
@@ -634,6 +690,8 @@ class Api:
             self.push_log("本次没有获取到任何产品文档链接，未导出 txt", "err")
             return
 
+        # 缓存本次结果，供「预览」按钮查看（无需落盘）
+        self._preview_store["product_docs"] = [list(t) for t in results]
         self.push_log(f"💾 共获取 {len(results)} 条文档链接，请选择保存位置导出「产品文档&维护手册.txt」", "info")
         path = self.save_file(
             ["文本文件 (*.txt)", "所有文件 (*.*)"], "产品文档&维护手册.txt")
@@ -821,7 +879,6 @@ class Api:
     def _collect_worker(self, devices, for_warranty=False):
         timeout = getattr(self, "_timeout", 10)
         loc = getattr(self, "_location", {"province": "", "city": "", "address": ""})
-        append = getattr(self, "_append_mode", False)
         total = len(devices)
 
         def collect_one(dev, i):
@@ -877,21 +934,24 @@ class Api:
         records = [payload for ok, payload in results if ok]
         failed = [payload for ok, payload in results if not ok and payload]
 
-        if append:
-            self._batch_records.extend(records)
-            self.push_log(f"本次完成 {len(records)} 台，累计 {len(self._batch_records)} 台（追加模式）", "ok")
-        else:
-            self._batch_records = records
+        # 统一合并进内存临时区：去重、不覆盖，直到导出 Excel 才落盘并清空
+        added = self._merge_device_records(records)
+        dup = len(records) - added
+        if dup:
+            self.push_log(f"  ℹ️ 本次有 {dup} 条设备记录与已有档案重复，已自动跳过", "info")
         if self._stop_flag:
             self.push_log("用户已停止采集", "err")
         self.push_log(f"\n采集结束：成功 {len(records)}，失败 {len(failed)}",
                       "ok" if not failed else "err")
         if failed:
             self.push_log("失败列表: " + ", ".join(failed), "err")
+        with self._buffer_lock:
+            total_records = len(self._batch_records)
         if for_warranty:
-            self.push_log(f"✅ 已为维保查询采集 {len(records)} 台设备（累计 {len(self._batch_records)} 条记录）", "ok")
+            self.push_log(f"✅ 已为维保查询采集 {len(records)} 台设备（临时档案累计 {total_records} 条）", "ok")
         else:
-            self.push_log(f"✅ 采集记录已就绪（{len(self._batch_records)} 条），点击【导出 Excel】保存", "ok")
+            self.push_log(f"✅ 采集记录已就绪（临时档案累计 {total_records} 条），点击【导出 Excel】保存", "ok")
+        self.push_export_status()
         return records
 
     # ---- 导出配置 ----
@@ -944,6 +1004,8 @@ class Api:
             self.push_log("没有成功导出的配置", "err")
             return
 
+        # 缓存本次结果，供「预览」按钮查看（无需落盘）
+        self._preview_store["config"] = [[n, c] for n, c in configs]
         self.push_log(f"\n导出配置完成：成功 {len(configs)} 台", "ok")
         if not save_dir:
             self.push_log("未选择保存目录，配置未在磁盘保存", "info")
@@ -965,8 +1027,9 @@ class Api:
 
     # ---- 导出 Excel ----
     def save_excel(self, save_path, project_name="", province=None, city=None, address=None):
-        if not self._batch_records:
-            return {"ok": False, "error": "暂无可保存的采集记录"}
+        # 设备记录不是必需：只手工查了 ESN / 只读了维保表时，也可导出（设备信息表为空）
+        if not self.get_export_status()["can_export"]:
+            return {"ok": False, "error": "暂无可保存的数据（设备记录或维保信息）"}
         # 导出时以界面当前位置信息为准（用户可能先采集、后填写位置）
         if province is not None or city is not None or address is not None:
             self.set_location(province, city, address)
@@ -977,24 +1040,40 @@ class Api:
             append = getattr(self, "_append_mode", False)
             # 每条记录都回填最新的项目位置信息，确保「设备信息」表的省份/城市/详细地址不为空
             loc = getattr(self, "_location", {"province": "", "city": "", "address": ""})
-            for rec in self._batch_records:
+            with self._buffer_lock:
+                records = [dict(r) for r in self._batch_records]
+                warranty_rows = list(self._warranty_cache)
+            for rec in records:
                 if (loc.get("province") or loc.get("city") or loc.get("address")):
                     rec["province"] = loc.get("province", "")
                     rec["city"] = loc.get("city", "")
                     rec["address"] = loc.get("address", "")
-            excel_utils.write_device_records(
-                TEMPLATE_FILE, self._batch_records, save_path, append=append)
-            if self._warranty_cache:
+
+            if records:
+                excel_utils.write_device_records(
+                    TEMPLATE_FILE, records, save_path, append=append)
+            else:
+                # 无设备记录：仍需生成一份基于模板的空档案（设备信息表为空）
+                if not (append and os.path.isfile(save_path)):
+                    shutil.copyfile(TEMPLATE_FILE, save_path)
+                self.push_log("  ⚠️ 本次没有设备采集记录，「设备信息」表为空", "warn")
+
+            if warranty_rows:
                 written, skipped = excel_utils.append_warranty_to_excel(
-                    save_path, self._warranty_cache)
+                    save_path, warranty_rows)
                 if skipped:
                     self.push_log(f"  ℹ️ 跳过 {skipped} 行重复维保数据（档案中已存在）", "info")
-                self._warranty_cache = []
+
             self._last_result_path = save_path
-            self.push_log(f"\n✅ 已保存 {len(self._batch_records)} 条记录到：", "ok")
+            self.push_log(f"\n✅ 已保存档案到：", "ok")
             self.push_log(f"   {save_path}", "ok")
-            if not append:
-                self._batch_records = []
+            self.push_log(f"   设备信息 {len(records)} 条 / 维保信息 {len(warranty_rows)} 条", "ok")
+
+            # 导出成功后清空内存临时区（无论是否勾追加模式）
+            d, w = self.clear_temp_buffer()
+            self.push_log(f"🧹 已清空临时档案（设备 {d} / 维保 {w}），后续新增数据将重新开始累积", "info")
+            if not records:
+                self.push_log("ℹ️ 提示：设备信息表为空，因为本次只查询了 ESN/维保、未采集设备", "info")
         except Exception as e:
             self.push_log(f"保存失败: {e}", "err")
 
@@ -1160,19 +1239,21 @@ class Api:
         self._commit_warranty_rows(session_rows, multi)
 
     def _commit_warranty_rows(self, rows, multi):
-        """把本次查询的最终结果写入档案：多批合并 / 单批覆盖。"""
-        tag = "合并" if multi else "覆盖"
-        if self._last_result_path and os.path.isfile(self._last_result_path):
-            written = excel_utils.replace_warranty_in_excel(
-                self._last_result_path, rows)
-            self.push_log(
-                f"✅ 已将 {len(rows)} 行维保数据{tag}写入当前档案（实际 {written} 行）：", "ok")
-            self.push_log(f"   {self._last_result_path}", "ok")
-        else:
-            self._warranty_cache = list(rows)
-            self.push_log(
-                f"⚠️ 暂未导出档案，维保数据已{tag}暂存（{len(rows)} 行），导出 Excel 时一并写入",
-                "info")
+        """把本次查询的最终结果合并进内存临时区（去重、不覆盖）。
+
+        无论单批还是多批，都只在临时档案中累积；导出 Excel 时统一落盘。
+        """
+        added = self._merge_warranty_rows(rows)
+        dup = len(rows) - added
+        tag = "多批" if multi else "单批"
+        if dup:
+            self.push_log(f"  ℹ️ 跳过 {dup} 行重复维保数据（临时档案中已存在）", "info")
+        with self._buffer_lock:
+            total_war = len(self._warranty_cache)
+        self.push_log(
+            f"✅ {tag}查询结果已合并到临时档案（新增 {added} 行，累计 {total_war} 行），导出 Excel 时写入",
+            "ok")
+        self.push_export_status()
         # 查询已从「读单个文件」变为「一批结果」，旧的按文件签名去重不再适用
         self._warranty_loaded_sig = None
 
@@ -1182,6 +1263,79 @@ class Api:
         self._captcha_event.set()
         self._js("window.App.hideCaptcha()")
         return {"ok": True}
+
+    # ---- 预览（不落盘，只在弹窗展示）----
+    @staticmethod
+    def _text_table(headers, rows, max_rows=200, max_cell=42):
+        """把行数据排版成等宽文本表格，供 <pre> 展示。"""
+        headers = [str(h) for h in headers]
+        body = [[("" if v is None else str(v)) for v in r] for r in rows[:max_rows]]
+        width = [len(h) for h in headers]
+        for r in body:
+            for i, v in enumerate(r):
+                if i < len(width):
+                    width[i] = max(width[i], min(len(v), max_cell))
+
+        def clip(v, w):
+            v = v.replace("\n", " ")
+            return (v[:w - 1] + "…") if len(v) > w else v.ljust(w)
+
+        line = " | ".join(clip(h, width[i]) for i, h in enumerate(headers))
+        sep = "-+-".join("-" * w for w in width)
+        out = [line, sep]
+        out += [" | ".join(clip(v, width[i]) for i, v in enumerate(r)) for r in body]
+        if not body:
+            out.append("(空)")
+        if len(rows) > max_rows:
+            out.append(f"... 其余 {len(rows) - max_rows} 行省略")
+        return "\n".join(out)
+
+    def preview_excel(self):
+        """预览即将导出的设备档案：设备信息表 + 维保信息表。"""
+        with self._buffer_lock:
+            records = [dict(r) for r in self._batch_records]
+            warranty = list(self._warranty_cache)
+
+        dev_headers = ["序号", "网元名称", "设备型号", "ESN", "省份", "城市", "详细地址", "主机版本", "补丁版本"]
+        dev_rows = [[i + 1, r.get("ne_name", ""), r.get("device_model", ""), r.get("esn", ""),
+                     r.get("province", ""), r.get("city", ""), r.get("address", ""),
+                     r.get("host_ver", ""), r.get("patch_ver", "")] for i, r in enumerate(records)]
+        war_headers = ["发货条码", "型号", "描述", "服务开始", "服务结束", "服务包名称"]
+        war_rows = [list(r)[:6] for r in warranty]
+
+        parts = ["【设备信息】", self._text_table(dev_headers, dev_rows),
+                 "", "【维保信息】", self._text_table(war_headers, war_rows)]
+        if not records:
+            parts.append("")
+            parts.append("提示：设备信息表为空（本次未采集设备，仅手工查询 ESN/维保）。")
+        return {"ok": True, "title": "设备档案导出预览",
+                "text": "\n".join(parts),
+                "devices": len(records), "warranty": len(warranty)}
+
+    def preview_config(self):
+        """预览最近一次导出的配置内容。"""
+        configs = self._preview_store.get("config") or []
+        if not configs:
+            return {"ok": False, "error": "暂无配置预览：请先执行一次「导出配置」"}
+        chunks = []
+        for ne_name, text in configs[:20]:
+            chunks.append(f"===== {ne_name} =====")
+            chunks.append(str(text)[:4000])
+        if len(configs) > 20:
+            chunks.append(f"... 其余 {len(configs) - 20} 台配置省略")
+        return {"ok": True, "title": f"配置导出预览（{len(configs)} 台）", "text": "\n".join(chunks)}
+
+    def preview_product_docs(self):
+        """预览最近一次查询的产品文档&维护手册内容。"""
+        entries = self._preview_store.get("product_docs") or []
+        if not entries:
+            return {"ok": False, "error": "暂无产品文档预览：请先执行一次「产品文档&维护手册」查询"}
+        lines = []
+        for title, link in entries:
+            lines.append(f"{title}：")
+            lines.append(str(link))
+        return {"ok": True, "title": f"产品文档&维护手册预览（{len(entries)} 条）",
+                "text": "\n".join(lines)}
 
     # ---- 工具 ----
     def get_project_name(self):
@@ -1194,7 +1348,7 @@ class Api:
     # ============ 自动更新（GitHub Releases）============
     @staticmethod
     def _version_key(v):
-        """把 v2.5 / 2.5.1 这样的版本号转成可比较的元组。"""
+        """把 v2.6 / 2.6.1 这样的版本号转成可比较的元组。"""
         nums = re.findall(r"\d+", str(v or ""))
         return tuple(int(x) for x in nums[:3]) if nums else (0, 0, 0)
 
