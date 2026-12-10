@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>转维材料助手 · 工程交付工具</title>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div id="app" v-cloak>
+
+  <!-- 顶部标题栏 -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <rect x="2" y="3" width="20" height="7" rx="2"/>
+          <rect x="2" y="14" width="20" height="7" rx="2"/>
+          <circle cx="6" cy="6.5" r="1" fill="currentColor"/>
+          <circle cx="6" cy="17.5" r="1" fill="currentColor"/>
+          <path d="M10 6.5h7M10 17.5h7" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>转维材料助手</h1>
+        <span>网络设备信息采集 · 工程交付工具</span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <button class="version-badge" :class="{ 'has-update': updateInfo.hasUpdate }" @click="openUpdateDialog" title="点击检查更新">
+        <span v-if="updateInfo.hasUpdate">● 有新版本 {{ updateInfo.latest }}</span>
+        <span v-else>v2.5</span>
+      </button>
+      <span class="status-dot" :class="busy ? 'working' : 'ready'"></span>
+      <span class="status-text">{{ statusText }}</span>
+    </div>
+  </header>
+
+  <main class="layout">
+
+    <!-- 左侧主区 -->
+    <section class="main-col">
+
+      <!-- 设备列表卡片 -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">
+            <span class="step-num">01</span>
+            <h2>设备列表</h2>
+            <span class="count-pill">{{ devices.length }} 台</span>
+            <span class="checked-pill">已选 {{ checkedCount }}</span>
+          </div>
+          <div class="toolbar">
+            <button class="btn btn-primary btn-sm" @click="openAddDialog">
+              <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>新增
+            </button>
+            <button class="btn btn-ghost btn-sm" @click="importBatch">
+              <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 17v3h16v-3"/></svg>批量导入
+            </button>
+            <button class="btn btn-ghost btn-sm" @click="downloadTemplate">
+              <svg viewBox="0 0 24 24"><path d="M12 17V5M7 10l5-5 5 5M4 19h16"/></svg>下载模板
+            </button>
+            <button class="btn btn-ghost btn-sm" @click="openSortDialog">
+              <svg viewBox="0 0 24 24"><path d="M7 4v16M7 4L4 7M7 4l3 3M17 20V4M17 20l-3-3M17 20l3-3"/></svg>排序
+            </button>
+            <span class="toolbar-sep"></span>
+            <button class="btn btn-ghost btn-sm" @click="callApi('set_all_selected', true)">全选</button>
+            <button class="btn btn-ghost btn-sm" @click="callApi('clear_devices')" :disabled="!devices.length">清空</button>
+          </div>
+        </div>
+
+        <div class="settings-row">
+          <label>超时 <input type="number" v-model.number="settings.timeout" min="3" max="60" class="mini-input" @change="watchSettings"> 秒</label>
+          <label>默认端口 <input type="number" v-model.number="settings.port" min="1" max="65535" class="mini-input" @change="watchSettings"></label>
+          <label>并发数 <input type="number" v-model.number="settings.parallel" min="1" max="32" class="mini-input" @change="watchSettings" title="测试连通/采集维保/导出配置同时进行的设备数"></label>
+          <label class="checkbox-label"><input type="checkbox" v-model="settings.append" @change="watchSettings"> 追加模式（多次采集合并）</label>
+          <label>维保浏览器
+            <select v-model="settings.browser" @change="onBrowserChange" class="mini-select">
+              <option value="auto">自动检测</option>
+              <option v-for="b in availableBrowsers" :key="b" :value="b">{{ b }}</option>
+            </select>
+          </label>
+          <label class="checkbox-label"><input type="checkbox" v-model="settings.browserBackground" @change="onBrowserChange"> 浏览器后台运行</label>
+          <label>更新源
+            <input v-model="settings.updateRepo" @change="onRepoChange" class="repo-input" placeholder="owner/repo" title="填写 GitHub 仓库 owner/repo，每次启动自动检查更新">
+          </label>
+          <span class="settings-hint">用本机浏览器查询维保（无需登录）；后台运行时窗口不占用屏幕；更新源格式 owner/repo</span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="device-table">
+            <thead>
+              <tr>
+                <th class="col-check"><input type="checkbox" :checked="allSelected" @change="toggleSelectAll"></th>
+                <th class="col-status">状态</th>
+                <th>设备 IP 地址</th>
+                <th class="col-mode">登录模式</th>
+                <th>登录账号</th>
+                <th>设备名称</th>
+                <th>设备型号</th>
+                <th>主机版本</th>
+                <th>补丁版本</th>
+                <th class="col-actions">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="dev in devices" :key="dev.id" :class="{'row-busy': busy}">
+                <td class="col-check"><input type="checkbox" v-model="dev.sel" @change="updateDevice(dev)"></td>
+                <td class="col-status">
+                  <span v-if="dev.status==='ok'" class="badge badge-ok" title="成功">✓</span>
+                  <span v-else-if="dev.status==='fail'" class="badge badge-fail" title="失败">✕</span>
+                  <span v-else class="badge badge-idle">—</span>
+                </td>
+                <td class="mono">{{ dev.ip }}</td>
+                <td class="col-mode"><span class="mode-tag" :class="dev.mode === 'telnet' ? 'telnet' : 'ssh'">{{ (dev.mode || 'ssh').toUpperCase() }}</span></td>
+                <td>{{ dev.user }}</td>
+                <td :title="dev.ne_name">{{ dev.ne_name }}</td>
+                <td :title="dev.device_model">{{ dev.device_model }}</td>
+                <td class="mono">{{ dev.host_ver }}</td>
+                <td class="mono">{{ dev.patch_ver }}</td>
+                <td class="col-actions">
+                  <button class="icon-btn" @click="openEditDialog(dev)" title="编辑">
+                    <svg viewBox="0 0 24 24"><path d="M4 20h4L20 8l-4-4L4 16v4zM14 6l4 4"/></svg>
+                  </button>
+                  <button class="icon-btn danger" @click="removeDevice(dev)" title="删除">
+                    <svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14"/></svg>
+                  </button>
+                </td>
+              </tr>
+              <tr v-if="!devices.length">
+                <td colspan="10" class="empty-state">
+                  <svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>
+                  <p>暂无设备，点击「新增」或「批量导入」开始</p>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 项目位置信息 -->
+      <div class="card">
+        <div class="card-head compact">
+          <div class="card-title">
+            <span class="step-num">02</span>
+            <h2>项目位置信息</h2>
+            <span class="hint-text">将写入设备档案 Excel</span>
+          </div>
+        </div>
+        <div class="location-grid">
+          <label class="field"><span>省份</span><input v-model="location.province" placeholder="如：广东省" @change="syncLocation"></label>
+          <label class="field"><span>城市</span><input v-model="location.city" placeholder="如：深圳市" @change="syncLocation"></label>
+          <label class="field"><span>详细地址</span><input v-model="location.address" placeholder="如：XX区XX路XX机房" @change="syncLocation"></label>
+        </div>
+      </div>
+
+      <!-- 操作面板 -->
+      <div class="card">
+        <div class="card-head compact">
+          <div class="card-title">
+            <span class="step-num">03</span>
+            <h2>执行操作</h2>
+          </div>
+        </div>
+        <div class="action-grid">
+          <button class="action-btn" @click="callApi('test_connection')" :disabled="busy || !checkedCount">
+            <span class="action-icon blue"><svg viewBox="0 0 24 24"><path d="M2 12h4l3-8 6 16 3-8h4"/></svg></span>
+            <span class="action-label"><b>测试连通</b><small>按登录模式连接 + 读取基础信息</small></span>
+          </button>
+          <button class="action-btn" @click="exportConfig" :disabled="busy || !checkedCount">
+            <span class="action-icon teal"><svg viewBox="0 0 24 24"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg></span>
+            <span class="action-label"><b>导出配置</b><small>备份设备当前配置</small></span>
+          </button>
+          <button class="action-btn" @click="exportProductDocs" :disabled="busy || !devices.length">
+            <span class="action-icon teal"><svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5v-13z"/><path d="M8 7h8M8 11h8M8 15h5"/></svg></span>
+            <span class="action-label"><b>产品文档&amp;维护手册</b><small>按型号去重查询，汇总导出 txt</small></span>
+          </button>
+          <button class="action-btn primary" @click="openWarrantyDialog" :disabled="busy">
+            <span class="action-icon purple"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></span>
+            <span class="action-label"><b>采集维保</b><small>自动采集ESN+查询 / 手工导入</small></span>
+          </button>
+          <button class="action-btn" @click="importWarranty" :disabled="busy">
+            <span class="action-icon orange"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 17v3h16v-3"/></svg></span>
+            <span class="action-label"><b>读取维保表</b><small>自动读取最新 ivyborg.xls</small></span>
+          </button>
+          <button class="action-btn" @click="saveExcel" :disabled="busy || !recordCount">
+            <span class="action-icon green"><svg viewBox="0 0 24 24"><path d="M4 4h13l3 3v13H4zM8 4v6h8V4M8 20v-6h8v6"/></svg></span>
+            <span class="action-label"><b>导出 Excel</b><small>保存采集信息形成设备档案文件 <em v-if="recordCount">({{ recordCount }})</em></small></span>
+          </button>
+        </div>
+        <button class="stop-btn" @click="callApi('stop')" :disabled="!busy">
+          <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>
+          停止当前任务
+        </button>
+      </div>
+
+    </section>
+
+    <!-- 右侧日志区 -->
+    <aside class="log-panel">
+      <div class="card log-card">
+        <div class="card-head compact">
+          <div class="card-title">
+            <span class="step-num">04</span>
+            <h2>实时输出</h2>
+          </div>
+          <button class="btn btn-ghost btn-xs" @click="callApi('clear_log')">清空</button>
+        </div>
+
+        <!-- 进度 -->
+        <div class="progress-block">
+          <div class="progress-track">
+            <div class="progress-fill" :style="{width: progressPercent + '%'}" :class="{indeterminate: indeterminate}"></div>
+          </div>
+          <span class="progress-label">{{ progressText }}</span>
+        </div>
+
+        <div class="log-console" ref="logConsole">
+          <div v-for="(line, i) in logs" :key="i" class="log-line" :class="'log-' + line.tag">
+            <span class="log-time">{{ line.time }}</span>
+            <span class="log-msg">{{ line.msg }}</span>
+          </div>
+          <div v-if="!logs.length" class="log-placeholder">等待操作... 日志将在这里实时显示</div>
+        </div>
+      </div>
+    </aside>
+
+  </main>
+
+  <!-- 新增/编辑设备弹窗 -->
+  <div class="modal-mask" v-if="deviceDialog.show" @click.self="deviceDialog.show=false">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>{{ deviceDialog.edit ? '编辑设备' : '新增设备' }}</h3>
+        <button class="modal-close" @click="deviceDialog.show=false">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field"><span>设备 IP 地址 <em>*</em></span><input v-model="deviceDialog.form.ip" class="mono" placeholder="192.168.1.1"></label>
+        <label class="field"><span>登录模式 <em>*</em></span>
+          <select v-model="deviceDialog.form.mode" @change="onModeChange">
+            <option value="ssh">SSH（默认端口 22）</option>
+            <option value="telnet">Telnet（默认端口 23）</option>
+          </select>
+        </label>
+        <div class="field-row">
+          <label class="field"><span>登录账号 <em>*</em></span><input v-model="deviceDialog.form.user" placeholder="admin"></label>
+          <label class="field"><span>登录密码 <em>*</em></span><input type="password" v-model="deviceDialog.form.pwd" placeholder="••••••"></label>
+        </div>
+        <label class="field"><span>端口</span><input type="number" v-model.number="deviceDialog.form.port" class="short"></label>
+        <p class="form-error" v-if="deviceDialog.error">{{ deviceDialog.error }}</p>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" @click="deviceDialog.show=false">取消</button>
+        <button class="btn btn-primary" @click="submitDevice">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 采集维保：模式选择 / 手工 ESN -->
+  <div class="modal-mask" v-if="warrantyDialog.show" @click.self="warrantyDialog.show=false">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3>{{ warrantyDialog.stage === 'choose' ? '采集维保' : '手工导入 ESN' }}</h3>
+        <button class="modal-close" @click="warrantyDialog.show=false">×</button>
+      </div>
+      <div class="modal-body">
+        <template v-if="warrantyDialog.stage === 'choose'">
+          <p class="hint-text">请选择 ESN 来源</p>
+          <div class="choice-grid">
+            <button class="choice-btn" @click="chooseAutoWarranty">
+              <b>自动采集</b>
+              <small>并发登录选中设备获取 ESN（已有型号/版本/补丁则只查 ESN），再查询维保</small>
+            </button>
+            <button class="choice-btn" @click="chooseManualWarranty">
+              <b>手工导入 ESN</b>
+              <small>粘贴 ESN 号码查询；超过 20 个自动分批并合并结果</small>
+            </button>
+          </div>
+        </template>
+        <template v-else>
+          <p class="hint-text">粘贴 ESN 号，支持换行 / 逗号 / 空格分隔（重复自动去重）</p>
+          <textarea v-model="warrantyDialog.esnText" class="esn-input" rows="8"
+                    placeholder="例如：&#10;210231ABCDEFG&#10;210231HIJKLMN"></textarea>
+          <p class="esn-count">
+            识别到 <b>{{ manualEsnCount }}</b> 个 ESN
+            <span v-if="manualEsnCount > 20">（超过 20，将分 {{ Math.ceil(manualEsnCount / 20) }} 批查询并合并结果）</span>
+            <span v-else>（单次查询，结果覆盖旧数据）</span>
+          </p>
+          <p class="form-error" v-if="warrantyDialog.error">{{ warrantyDialog.error }}</p>
+          <div class="choice-actions">
+            <button class="btn btn-ghost" @click="warrantyDialog.stage='choose'">返回</button>
+            <button class="btn btn-primary" @click="submitManualWarranty">开始查询</button>
+          </div>
+        </template>
+      </div>
+    </div>
+  </div>
+
+  <!-- 排序弹窗 -->
+  <div class="modal-mask" v-if="sortDialog.show" @click.self="sortDialog.show=false">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3>排序设备列表</h3>
+        <button class="modal-close" @click="sortDialog.show=false">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field"><span>排序列</span>
+          <select v-model="sortDialog.key">
+            <option value="ip">设备 IP 地址</option>
+            <option value="ne_name">设备名称</option>
+            <option value="device_model">设备型号</option>
+            <option value="host_ver">主机版本</option>
+            <option value="patch_ver">补丁版本</option>
+          </select>
+        </label>
+        <label class="field"><span>排序方式</span>
+          <select v-model="sortDialog.desc">
+            <option :value="false">升序（从小到大）</option>
+            <option :value="true">降序（从大到小）</option>
+          </select>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" @click="sortDialog.show=false">取消</button>
+        <button class="btn btn-primary" @click="submitSort">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 项目名称弹窗 -->
+  <div class="modal-mask" v-if="projectDialog.show" @click.self="projectDialog.show=false">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3>{{ projectDialog.title }}</h3>
+        <button class="modal-close" @click="projectDialog.show=false">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field"><span>项目名称</span><input v-model="projectDialog.name" placeholder="如：XX局点改造"></label>
+        <p class="hint-text">文件名格式：{{ projectDialog.name || '项目名称' }}项目-{{ projectDialog.hint }}</p>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" @click="projectDialog.show=false">取消</button>
+        <button class="btn btn-primary" @click="submitProject">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 验证码弹窗 -->
+  <div class="modal-mask captcha-mask" v-if="captcha.show">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3>输入验证码</h3>
+        <span class="captcha-batch">第 {{ captcha.batch }} / {{ captcha.total }} 批</span>
+      </div>
+      <div class="modal-body captcha-body">
+        <p class="hint-text">验证码图片如下，输入图中字符后点击确定</p>
+        <img :src="captcha.image" alt="验证码" class="captcha-img">
+        <input v-model="captcha.value" @keyup.enter="submitCaptcha" class="captcha-input" placeholder="输入验证码" autofocus>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" @click="submitCaptchaSkip">跳过此批</button>
+        <button class="btn btn-primary" @click="submitCaptcha">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 版本更新 -->
+  <div class="modal-mask" v-if="updateDialog.show" @click.self="updateDialog.show=false">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3>{{ updateDialog.hasUpdate ? '发现新版本' : '版本信息' }}</h3>
+        <button class="modal-close" @click="updateDialog.show=false">×</button>
+      </div>
+      <div class="modal-body update-body">
+        <div v-if="updateDialog.checking" class="update-state">
+          <div class="update-spinner"></div>
+          <p>正在检查更新 ...</p>
+        </div>
+        <template v-else>
+          <div class="update-version-row">
+            <span>当前版本 <b>v{{ updateDialog.current }}</b></span>
+            <span v-if="updateDialog.hasUpdate">→ 最新版本 <b class="hl">v{{ updateDialog.latest }}</b></span>
+          </div>
+          <p v-if="updateDialog.name" class="update-name">{{ updateDialog.name }}</p>
+          <pre v-if="updateDialog.notes" class="update-notes">{{ updateDialog.notes }}</pre>
+          <p v-if="!updateDialog.repoConfigured" class="update-tip">
+            未配置更新源：请在设置栏填写 GitHub 仓库（格式 <code>owner/repo</code>，例如 <code>THK-J/zhuanwei-material-assistant</code>）。
+          </p>
+          <p v-else-if="!updateDialog.hasUpdate" class="update-tip">当前已是最新版本。</p>
+          <p v-if="updateDialog.hasUpdate" class="update-tip">
+            点击「立即更新」后会自动下载并替换程序，期间程序会关闭并重新启动。
+          </p>
+          <p v-if="updateDialog.error" class="form-error">{{ updateDialog.error }}</p>
+        </template>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" @click="updateDialog.show=false">关闭</button>
+        <button v-if="updateDialog.hasUpdate" class="btn btn-primary" @click="doUpdate" :disabled="updateDialog.updating">
+          {{ updateDialog.updating ? '正在更新 ...' : '立即更新' }}
+        </button>
+        <button v-else class="btn btn-ghost" @click="checkUpdate(false)" :disabled="updateDialog.checking">重新检查</button>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<script src="assets/vue.global.prod.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
