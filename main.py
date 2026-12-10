@@ -70,7 +70,7 @@ def main():
     icon = resource_path(os.path.join("assets", "app_icon.ico"))
 
     window = webview.create_window(
-        title="转维材料助手 v2.5 · 工程交付工具",
+        title="转维材料助手 v2.6 · 工程交付工具",
         url=ui_index,
         js_api=api,
         width=1500,
