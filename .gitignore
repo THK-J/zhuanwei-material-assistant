@@ -1,0 +1,13 @@
+dist/
+build/
+build_onefile/
+node_modules/
+*.pyc
+__pycache__/
+updates/
+update_config.json
+device_list_cache.json
+browser_config.json
+_browser_profile/
+*_backup.exe
+_test_*.py
