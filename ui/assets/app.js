@@ -28,10 +28,10 @@ const app = createApp({
     const availableBrowsers = ref([]);
 
     // 自动更新：版本徽章状态 + 更新弹窗
-    const updateInfo = reactive({ hasUpdate: false, latest: '', current: '2.5' });
+    const updateInfo = reactive({ hasUpdate: false, latest: '', current: '2.6' });
     const updateDialog = reactive({
       show: false, checking: false, updating: false,
-      hasUpdate: false, current: '2.5', latest: '', name: '', notes: '',
+      hasUpdate: false, current: '2.6', latest: '', name: '', notes: '',
       repoConfigured: true, error: '', releaseUrl: ''
     });
     const location = reactive({ province: '', city: '', address: '' });
@@ -43,6 +43,9 @@ const app = createApp({
     const checkedCount = computed(() => devices.value.filter(d => d.sel).length);
     const allSelected = computed(() => devices.value.length > 0 && devices.value.every(d => d.sel));
     const recordCount = ref(0);
+    // 内存临时档案计数：设备/维保任一有数据即可导出 Excel
+    const exportStatus = reactive({ devices: 0, warranty: 0, can_export: false });
+    const canExport = computed(() => exportStatus.can_export);
     const manualEsnCount = computed(() => {
       const tokens = warrantyDialog.esnText.toUpperCase().match(/[A-Z0-9]{6,24}/g) || [];
       const set = new Set();
@@ -60,6 +63,8 @@ const app = createApp({
     const projectDialog = reactive({ show: false, title: '请填写项目名称', hint: '设备档案', name: '', resolve: null });
     const warrantyDialog = reactive({ show: false, stage: 'choose', esnText: '', error: '' });
     const captcha = reactive({ show: false, image: '', value: '', batch: 1, total: 1 });
+    // 内容预览弹窗（导出 Excel / 配置 / 产品文档共用）
+    const previewDialog = reactive({ show: false, title: '', text: '', loading: false, error: '' });
 
     let api = null;
 
@@ -120,6 +125,12 @@ const app = createApp({
       },
       setRecordCount(n) {
         recordCount.value = n;
+      },
+      setExportStatus(s) {
+        if (!s) return;
+        exportStatus.devices = s.devices || 0;
+        exportStatus.warranty = s.warranty || 0;
+        exportStatus.can_export = !!s.can_export;
       },
     };
 
@@ -357,6 +368,11 @@ const app = createApp({
       });
     }
     function saveExcel() {
+      // 无设备记录（只查了 ESN/维保）时先提醒：设备信息表将为空
+      if (!exportStatus.devices) {
+        window.App.pushLog('⚠️ 当前没有设备采集记录，导出的「设备信息」表为空（仅含维保信息）', 'warn');
+        if (!window.confirm('当前没有设备采集记录，导出的设备档案「设备信息」表将为空。\n\n如果你只手工查询了 ESN / 导入了维保表，这是正常的。\n\n是否继续导出？')) return;
+      }
       askProject('设备档案 · 项目名称', '设备档案').then(name => {
         if (!name) return;
         // 默认文件名带上项目名称，与弹窗提示「XX项目-设备档案」一致
@@ -365,6 +381,28 @@ const app = createApp({
           if (path) callApi('save_excel', path, name,
             location.province, location.city, location.address);
         });
+      });
+    }
+
+    // ---------- 内容预览 ----------
+    function preview(kind) {
+      previewDialog.show = true;
+      previewDialog.title = '预览';
+      previewDialog.text = '';
+      previewDialog.error = '';
+      previewDialog.loading = true;
+      const apiName = { excel: 'preview_excel', config: 'preview_config', product_docs: 'preview_product_docs' }[kind];
+      callApiAsync(apiName).then(r => {
+        previewDialog.loading = false;
+        if (!r || !r.ok) {
+          previewDialog.error = (r && r.error) || '暂无可预览内容';
+          return;
+        }
+        previewDialog.title = r.title || '预览';
+        previewDialog.text = r.text || '';
+      }).catch(e => {
+        previewDialog.loading = false;
+        previewDialog.error = '预览失败：' + e;
       });
     }
 
@@ -399,6 +437,7 @@ const app = createApp({
             updateInfo.current = state.update.current || updateInfo.current;
             updateDialog.current = updateInfo.current;
           }
+          if (state.export_status) window.App.setExportStatus(state.export_status);
           // 启动后静默检查更新（联网状态下自动进行，失败不影响使用）
           setTimeout(() => checkUpdate(true), 1500);
         });
@@ -415,7 +454,7 @@ const app = createApp({
       settings, availableBrowsers, onBrowserChange,
       updateInfo, updateDialog, checkUpdate, openUpdateDialog, doUpdate, onRepoChange,
       location, progressPercent, progressText, indeterminate,
-      checkedCount, allSelected, recordCount,
+      checkedCount, allSelected, recordCount, exportStatus, canExport, previewDialog, preview,
       deviceDialog, sortDialog, projectDialog, captcha, onModeChange,
       warrantyDialog, manualEsnCount, openWarrantyDialog,
       chooseAutoWarranty, chooseManualWarranty, submitManualWarranty,
